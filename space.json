@@ -1,0 +1,8 @@
+{
+  "description": "واجهة عربية احترافية لنموذج أعمال المدرسة تتيح إدخال بيانات المدرسة والبحث في بنود الأعمال واختيارها مع التصنيف والوحدة والكمية والصور.",
+  "entry": "client/dist/index.html",
+  "name": "نموذج أعمال المدرسة",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "nmwdhj-ml-lmdrs"
+}

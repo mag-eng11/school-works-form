@@ -1,0 +1,20 @@
+# أسرار وبيانات محلية — لا تُرفع أبدًا
+.env
+.env.*
+!.env.example
+app.db
+app.db-shm
+app.db-wal
+blobs/
+node_modules/
+.space-build/
+.space-build-cloudflare/
+.space-build-cvm/
+audits/
+.harness/
+
+# مخرجات بناء — تُولّد من المصدر
+client/dist/
+server/dist/
+dist/
+.DS_Store

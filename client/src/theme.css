@@ -1,0 +1,99 @@
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --font-sans: "IBM Plex Sans Arabic", system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #eef2f5;
+  --surface: #ffffff;
+  --surface-alt: #f4f8f6;
+  --text: #1a2b3c;
+  --dim: #5d7183;
+  --border: #d7e0e8;
+  --accent: #16324f;
+  --on-accent: #ffffff;
+  --sage: #5f826e;
+  --sage-soft: #e3ede6;
+  --danger: #b3261e;
+  --danger-soft: #fbeae9;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-alt);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1620;
+    --surface: #16222f;
+    --surface-alt: #1b2a3a;
+    --text: #e8eff5;
+    --dim: #9db2c4;
+    --border: #2a3d50;
+    --accent: #7fa8c9;
+    --on-accent: #0d1620;
+    --sage: #93bda4;
+    --sage-soft: #1e3329;
+    --danger: #f2b8b5;
+    --danger-soft: #3a2321;
+  }
+}
+
+body {
+  font-family: var(--font-sans);
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+  unicode-bidi: plaintext;
+}
+
+/* Phone tap targets: at least 36px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+}
+
+/* Print: only the tidy sheet prints, in black on white. */
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+  #print-sheet {
+    color: #111111 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    border: none !important;
+    margin: 0 !important;
+    max-width: none !important;
+  }
+  #print-sheet * {
+    color: #111111 !important;
+    border-color: #999999 !important;
+    background: transparent !important;
+  }
+}
