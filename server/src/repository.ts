@@ -21,6 +21,11 @@ import * as schema from "./schema";
 
 export type ItemSource = "contract" | "additional";
 
+/** Hard cap the user asked for: at most 5 photos per item. Enforced
+ *  here on the server as well as in the attach UI and Excel export, so
+ *  a sixth photo can never be stored. */
+export const MAX_PHOTOS_PER_ITEM = 5;
+
 export interface FormSummary {
   id: number;
   schoolName: string;
@@ -313,6 +318,15 @@ export function createFormRepository(ctx: Ctx): FormRepository {
         .from(schema.formItems)
         .where(eq(schema.formItems.id, input.itemId));
       if (!item) throw new Error("البند غير موجود، احفظ النموذج أولًا");
+      const existing = await db
+        .select()
+        .from(schema.itemPhotos)
+        .where(eq(schema.itemPhotos.itemId, input.itemId));
+      if (existing.length >= MAX_PHOTOS_PER_ITEM) {
+        throw new Error(
+          `الحد الأقصى ${MAX_PHOTOS_PER_ITEM} صور لكل بند، احذف صورة أولًا إذا تبي تستبدلها`,
+        );
+      }
       const ext =
         input.mimeType === "image/png"
           ? "png"

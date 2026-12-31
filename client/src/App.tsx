@@ -15,6 +15,9 @@ import { buildXlsx, XLSX_MIME, type ExcelPhoto } from "./exportExcel";
 
 const FIELDS = actionFields<typeof Actions>();
 const MAX_ITEMS = 200;
+/** Hard cap the user asked for: at most 5 photos per item, everywhere —
+ *  attach UI, server save, and the Excel «صور الأعمال» column. */
+const MAX_PHOTOS_PER_ITEM = 5;
 
 setFailureNoticeText(
   () => "صار خطأ أثناء الحفظ، تحقق من الاتصال وحاول مرة ثانية",
@@ -27,6 +30,11 @@ interface PhotoState {
   id: number | null;
   url: string;
   pending?: { dataBase64: string; mimeType: "image/jpeg"; fileName: string };
+  /** Export-ready JPEG made at attach time and kept in state (also after
+   *  saving, for this session), so Excel export never has to fetch the
+   *  photo back from its URL — that fetch is what failed with
+   *  «تعذّرت قراءة 2 صورة» for freshly attached photos. */
+  thumb?: ExcelPhoto;
 }
 
 interface RowState {
@@ -219,47 +227,187 @@ function parseQty(text: string): number {
   return Number.isFinite(value) ? value : NaN;
 }
 
-/** Downscale a picked photo to max 1600px JPEG so uploads stay light. */
-async function preparePhoto(
-  file: File,
-): Promise<{ dataBase64: string; previewUrl: string }> {
-  const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-  const context = canvas.getContext("2d");
-  if (!context) throw new Error("تعذّرت معالجة الصورة");
-  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
-  const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-  return { dataBase64: dataUrl.split(",")[1] ?? "", previewUrl: dataUrl };
+interface DecodedImage {
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  cleanup: () => void;
 }
 
-/** Small JPEG thumbnail (max 320px) of an attached photo for the Excel
- *  export, with its pixel size so the export can keep the aspect ratio;
- *  returns null when the photo cannot be read (the caller warns the
- *  user instead of dropping it silently). */
-async function photoThumbnail(url: string): Promise<ExcelPhoto | null> {
-  try {
-    const response = await fetch(url);
-    if (!response.ok) return null;
-    const bitmap = await createImageBitmap(await response.blob());
-    const scale = Math.min(1, 320 / Math.max(bitmap.width, bitmap.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-    const context = canvas.getContext("2d");
-    if (!context) return null;
-    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    bitmap.close();
-    const dataBase64 = canvas.toDataURL("image/jpeg", 0.8).split(",")[1];
-    return dataBase64
-      ? { dataBase64, width: canvas.width, height: canvas.height }
-      : null;
-  } catch {
-    return null;
+/** Decode an image blob, honouring EXIF orientation. createImageBitmap
+ *  is tried first (with and without the orientation option, which older
+ *  browsers reject), then a plain <img> over an object URL — some
+ *  formats/browsers only decode through one of the two paths. */
+async function decodeImage(blob: Blob): Promise<DecodedImage> {
+  if (typeof createImageBitmap === "function") {
+    for (const options of [
+      { imageOrientation: "from-image" } as ImageBitmapOptions,
+      undefined,
+    ]) {
+      try {
+        const bitmap = await createImageBitmap(blob, options);
+        return {
+          source: bitmap,
+          width: bitmap.width,
+          height: bitmap.height,
+          cleanup: () => bitmap.close(),
+        };
+      } catch {
+        // fall through to the next decoder
+      }
+    }
   }
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const image = await loadImageElement(objectUrl);
+    return {
+      source: image,
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+      cleanup: () => URL.revokeObjectURL(objectUrl),
+    };
+  } catch (error) {
+    URL.revokeObjectURL(objectUrl);
+    throw error;
+  }
+}
+
+function loadImageElement(
+  src: string,
+  crossOrigin?: "anonymous",
+): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    if (crossOrigin) image.crossOrigin = crossOrigin;
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("تعذّرت قراءة الصورة"));
+    image.src = src;
+  });
+}
+
+/** Draw a decoded image onto a white-backed canvas capped at maxDim and
+ *  return it as JPEG base64 with its pixel size (aspect preserved). */
+function canvasJpeg(
+  decoded: DecodedImage,
+  maxDim: number,
+  quality: number,
+): ExcelPhoto & { dataUrl: string } {
+  const scale = Math.min(
+    1,
+    maxDim / Math.max(1, decoded.width, decoded.height),
+  );
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(decoded.width * scale));
+  canvas.height = Math.max(1, Math.round(decoded.height * scale));
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("تعذّرت معالجة الصورة");
+  // JPEG has no transparency: flatten onto white instead of black.
+  context.fillStyle = "#ffffff";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(decoded.source, 0, 0, canvas.width, canvas.height);
+  const dataUrl = canvas.toDataURL("image/jpeg", quality);
+  const dataBase64 = dataUrl.split(",")[1] ?? "";
+  if (!dataBase64) throw new Error("تعذّرت معالجة الصورة");
+  return { dataBase64, dataUrl, width: canvas.width, height: canvas.height };
+}
+
+/** Downscale a picked photo to max 1600px JPEG so uploads stay light,
+ *  and in the same pass make the max-720px JPEG the Excel export embeds,
+ *  so export never needs to read the photo back from a URL. */
+async function preparePhoto(file: File): Promise<{
+  dataBase64: string;
+  previewUrl: string;
+  thumb: ExcelPhoto;
+}> {
+  const decoded = await decodeImage(file);
+  try {
+    const full = canvasJpeg(decoded, 1600, 0.85);
+    const thumb = canvasJpeg(decoded, 720, 0.82);
+    return {
+      dataBase64: full.dataBase64,
+      previewUrl: full.dataUrl,
+      thumb: {
+        dataBase64: thumb.dataBase64,
+        width: thumb.width,
+        height: thumb.height,
+      },
+    };
+  } finally {
+    decoded.cleanup();
+  }
+}
+
+/** JPEG for the Excel export, with pixel size for aspect-preserving
+ *  placement; null only when every read path fails (the caller warns
+ *  the user instead of dropping the photo silently).
+ *
+ *  Read order matters: a photo attached in this session already carries
+ *  its export JPEG (thumb/pending bytes), so it is used directly with
+ *  no network read at all — fetching the data: preview URL is exactly
+ *  what the sandboxed frame blocked («تعذّرت قراءة 2 صورة»). Only a
+ *  photo loaded from a saved form is fetched from its blob URL, with
+ *  an <img> decode as fallback. */
+async function photoThumbnail(photo: PhotoState): Promise<ExcelPhoto | null> {
+  if (photo.thumb) return photo.thumb;
+  if (photo.pending) {
+    try {
+      const image = await loadImageElement(
+        `data:image/jpeg;base64,${photo.pending.dataBase64}`,
+      );
+      const thumb = canvasJpeg(
+        {
+          source: image,
+          width: image.naturalWidth,
+          height: image.naturalHeight,
+          cleanup: () => undefined,
+        },
+        720,
+        0.82,
+      );
+      return {
+        dataBase64: thumb.dataBase64,
+        width: thumb.width,
+        height: thumb.height,
+      };
+    } catch {
+      return null;
+    }
+  }
+  const attempts: (() => Promise<DecodedImage>)[] = [
+    async () => {
+      const response = await fetch(photo.url, {
+        credentials: "same-origin",
+      });
+      if (!response.ok) throw new Error("تعذّرت قراءة الصورة");
+      return decodeImage(await response.blob());
+    },
+    async () => {
+      const image = await loadImageElement(photo.url, "anonymous");
+      return {
+        source: image,
+        width: image.naturalWidth,
+        height: image.naturalHeight,
+        cleanup: () => undefined,
+      };
+    },
+  ];
+  for (const attempt of attempts) {
+    let decoded: DecodedImage | null = null;
+    try {
+      decoded = await attempt();
+      const thumb = canvasJpeg(decoded, 720, 0.82);
+      return {
+        dataBase64: thumb.dataBase64,
+        width: thumb.width,
+        height: thumb.height,
+      };
+    } catch {
+      // try the next read path
+    } finally {
+      decoded?.cleanup();
+    }
+  }
+  return null;
 }
 
 function SourceBadge({ source }: { source: CatalogSource }) {
@@ -513,34 +661,95 @@ export function App() {
 
   async function attachPhotos(row: RowState, files: FileList | null) {
     if (!files || files.length === 0) return;
+    const remaining = MAX_PHOTOS_PER_ITEM - row.photos.length;
+    if (remaining <= 0) {
+      showToast(
+        "err",
+        `الحد الأقصى ${MAX_PHOTOS_PER_ITEM} صور لكل بند، وهذا البند عنده ${MAX_PHOTOS_PER_ITEM} صور. احذف صورة أولًا إذا تبي تستبدلها.`,
+      );
+      return;
+    }
+    const selected = Array.from(files);
+    // Only as many as fit under the cap are read; the rest are refused
+    // with a clear count, never silently dropped or over-attached.
+    const accepted = selected.slice(0, remaining);
+    const overLimit = selected.length - accepted.length;
     setBusy(true);
     try {
       const prepared: PhotoState[] = [];
-      for (const file of Array.from(files)) {
-        if (!file.type.startsWith("image/")) continue;
-        const { dataBase64, previewUrl } = await preparePhoto(file);
-        prepared.push({
-          key: nextKey("photo"),
-          id: null,
-          url: previewUrl,
-          pending: { dataBase64, mimeType: "image/jpeg", fileName: file.name },
-        });
+      let notImages = 0;
+      let unreadable = 0;
+      for (const file of accepted) {
+        const looksLikeImage =
+          file.type.startsWith("image/") ||
+          /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(file.name);
+        if (!looksLikeImage) {
+          notImages += 1;
+          continue;
+        }
+        try {
+          const { dataBase64, previewUrl, thumb } = await preparePhoto(file);
+          prepared.push({
+            key: nextKey("photo"),
+            id: null,
+            url: previewUrl,
+            pending: {
+              dataBase64,
+              mimeType: "image/jpeg",
+              fileName: file.name,
+            },
+            thumb,
+          });
+        } catch {
+          // One unreadable file (e.g. HEIC this browser cannot decode)
+          // must not block the rest of the selection.
+          unreadable += 1;
+        }
       }
+      if (prepared.length > 0) {
+        setRows((prev) =>
+          prev.map((r) =>
+            r.clientKey === row.clientKey
+              ? {
+                  ...r,
+                  photos: [...r.photos, ...prepared].slice(
+                    0,
+                    MAX_PHOTOS_PER_ITEM,
+                  ),
+                }
+              : r,
+          ),
+        );
+        touch();
+      }
+      const notes: string[] = [];
+      if (overLimit > 0)
+        notes.push(
+          `رُفضت ${overLimit} صورة لأن الحد الأقصى ${MAX_PHOTOS_PER_ITEM} صور لكل بند`,
+        );
+      if (unreadable > 0)
+        notes.push(
+          `تعذّرت قراءة ${unreadable} صورة (جرّب JPG أو PNG بدل صيغ مثل HEIC)`,
+        );
+      if (notImages > 0) notes.push(`${notImages} ملف ليس صورة`);
       if (prepared.length === 0) {
-        showToast("err", "الملفات المختارة ليست صورًا");
-        return;
+        showToast(
+          "err",
+          notes.length > 0
+            ? `ما أُرفقت أي صورة: ${notes.join("، ")}`
+            : "الملفات المختارة ليست صورًا",
+        );
+      } else if (notes.length > 0) {
+        showToast(
+          "err",
+          `أُرفقت ${prepared.length} صورة، و${notes.join("، ")}`,
+        );
+      } else {
+        showToast(
+          "ok",
+          `أُرفقت الصور (${row.photos.length + prepared.length}/${MAX_PHOTOS_PER_ITEM})، وتُحفظ نهائيًا مع حفظ النموذج`,
+        );
       }
-      setRows((prev) =>
-        prev.map((r) =>
-          r.clientKey === row.clientKey
-            ? { ...r, photos: [...r.photos, ...prepared] }
-            : r,
-        ),
-      );
-      touch();
-      showToast("ok", "أُرفقت الصور، وتُحفظ نهائيًا مع حفظ النموذج");
-    } catch {
-      showToast("err", "تعذّرت قراءة إحدى الصور");
     } finally {
       setBusy(false);
     }
@@ -640,6 +849,9 @@ export function App() {
               key: photo.key,
               id: result.photo.id,
               url: result.photo.url,
+              // Keep the export JPEG for this session so exporting right
+              // after saving still needs no photo fetch.
+              thumb: photo.thumb,
             });
           } catch {
             photoFailures += 1;
@@ -784,11 +996,16 @@ export function App() {
     setExporting(true);
     try {
       let photoFailures = 0;
+      let photoOverflow = 0;
       const excelRows = await Promise.all(
         rows.map(async (row) => {
-          // Every attached photo is embedded, no per-row cap.
+          // At most 5 photos per item go into «صور الأعمال». A legacy
+          // form saved before the cap can hold more; the extras are
+          // reported below, never dropped silently.
+          const capped = row.photos.slice(0, MAX_PHOTOS_PER_ITEM);
+          photoOverflow += row.photos.length - capped.length;
           const thumbs = await Promise.all(
-            row.photos.map((photo) => photoThumbnail(photo.url)),
+            capped.map((photo) => photoThumbnail(photo)),
           );
           const okThumbs = thumbs.filter(
             (thumb): thumb is ExcelPhoto => thumb !== null,
@@ -807,7 +1024,9 @@ export function App() {
             quantity: row.heading ? null : qty,
             unitPrice: row.unitPrice,
             heading: row.heading,
-            photoCount: row.photos.length,
+            // The count written in the sheet is the photos actually
+            // embedded in the file.
+            photoCount: okThumbs.length,
             photos: okThumbs,
           };
         }),
@@ -829,16 +1048,26 @@ export function App() {
         const safeName =
           schoolName.trim().replace(/[\\/:*?"<>|]/g, "").trim() || "المدرسة";
         link.href = url;
-        link.download = `نموذج-أعمال-${safeName}.xlsx`;
+        link.download = `بنود إصلاحات مدرسة ${safeName}.xlsx`;
         link.click();
         URL.revokeObjectURL(url);
-        showToast("ok", "نُزّل ملف Excel منسّق (.xlsx) للنموذج");
+        showToast("ok", "نُزّل ملف النموذج المعتمد معبّأً ببيانات المدرسة والبنود");
       };
-      if (photoFailures > 0) {
-        // A corrupted/unreadable photo is never dropped silently.
+      if (photoFailures > 0 || photoOverflow > 0) {
+        // A corrupted/unreadable or over-cap photo is never dropped
+        // silently.
+        const parts: string[] = [];
+        if (photoFailures > 0)
+          parts.push(
+            `تعذّرت قراءة ${photoFailures} صورة مرفقة، ولن تظهر في ملف Excel`,
+          );
+        if (photoOverflow > 0)
+          parts.push(
+            `${photoOverflow} صورة فوق حد ${MAX_PHOTOS_PER_ITEM} صور لكل بند، ولن تظهر في الملف`,
+          );
         setConfirm({
-          title: "صور تعذّرت قراءتها",
-          body: `تعذّرت قراءة ${photoFailures} صورة مرفقة، ولن تظهر في ملف Excel. تصدّر الملف بدونها؟`,
+          title: "صور لن تظهر في الملف",
+          body: `${parts.join("، و")}. تصدّر الملف بدونها؟`,
           actionLabel: "تصدير بدونها",
           onConfirm: download,
         });
@@ -1605,59 +1834,93 @@ export function App() {
                       </div>
                     )}
 
-                    {/* Photos */}
+                    {/* Photos: max 5 per item, grid expands with the
+                        count (1 large, 2 side by side, 3 as 2+1,
+                        4 as 2×2, 5 as 3+2) mirroring the Excel
+                        «صور الأعمال» layout; object-contain, no crop. */}
                     <div className="mt-3 border-t border-[var(--border)] pt-3">
                       <div className="flex flex-wrap items-center gap-2">
                         <p className="text-sm font-semibold">
                           الصور
-                          {row.photos.length > 0 && (
-                            <span className="num mr-1 text-[var(--dim)]">
-                              ({row.photos.length})
-                            </span>
-                          )}
-                        </p>
-                        <label
-                          className="cursor-pointer rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm font-semibold"
-                          aria-label={`إرفاق صور للبند ${index + 1}`}
-                        >
-                          إرفاق صور
-                          <input
-                            type="file"
-                            accept="image/*"
-                            multiple
-                            className="sr-only"
-                            aria-label={`اختيار صور البند ${index + 1}`}
-                            onChange={(e) => {
-                              void attachPhotos(row, e.target.files);
-                              e.target.value = "";
-                            }}
-                          />
-                        </label>
-                        {row.photos.some((p) => p.pending) && (
-                          <span className="text-xs text-[var(--dim)]">
-                            صور جديدة تُحفظ مع حفظ النموذج
+                          <span className="num mr-1 text-[var(--dim)]">
+                            ({row.photos.length}/{MAX_PHOTOS_PER_ITEM})
                           </span>
+                        </p>
+                        {row.photos.length >= MAX_PHOTOS_PER_ITEM ? (
+                          <span
+                            className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-sm font-semibold text-[var(--dim)]"
+                            role="status"
+                          >
+                            اكتملت الصور — الحد الأقصى {MAX_PHOTOS_PER_ITEM}{" "}
+                            لكل بند
+                          </span>
+                        ) : (
+                          <label
+                            className="cursor-pointer rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm font-semibold"
+                            aria-label={`إرفاق صور للبند ${index + 1}`}
+                          >
+                            إرفاق صور
+                            <input
+                              type="file"
+                              accept="image/*,.heic,.heif"
+                              multiple
+                              className="sr-only"
+                              aria-label={`اختيار صور البند ${index + 1}`}
+                              onChange={(e) => {
+                                void attachPhotos(row, e.target.files);
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
                         )}
+                        <span className="text-xs text-[var(--dim)]">
+                          بحد أقصى {MAX_PHOTOS_PER_ITEM} صور، وتظهر بمكانها
+                          في عمود «صور الأعمال» عند تصدير Excel
+                          {row.photos.some((p) => p.pending) &&
+                            " · صور جديدة تُحفظ مع حفظ النموذج"}
+                        </span>
                       </div>
                       {row.photos.length > 0 && (
-                        <ul className="mt-2 flex flex-wrap gap-2">
-                          {row.photos.map((photo) => (
-                            <li key={photo.key} className="relative">
+                        <ul
+                          className={`mt-2 grid gap-2 ${
+                            row.photos.length === 1
+                              ? "max-w-sm grid-cols-1"
+                              : row.photos.length === 2 ||
+                                  row.photos.length === 4
+                                ? "max-w-lg grid-cols-2"
+                                : "grid-cols-3"
+                          }`}
+                        >
+                          {row.photos.map((photo, photoIndex) => (
+                            <li
+                              key={photo.key}
+                              className={`relative ${
+                                row.photos.length === 1
+                                  ? "h-44"
+                                  : row.photos.length === 3 &&
+                                      photoIndex === 2
+                                    ? "col-span-2 mx-auto h-32 w-1/2"
+                                    : row.photos.length <= 2 ||
+                                        row.photos.length === 4
+                                      ? "h-32"
+                                      : "h-28"
+                              }`}
+                            >
                               <button
                                 type="button"
                                 onClick={() => setLightbox(photo.url)}
-                                aria-label="تكبير الصورة"
-                                className="block overflow-hidden rounded-lg border border-[var(--border)]"
+                                aria-label={`تكبير الصورة ${photoIndex + 1} من البند ${index + 1}`}
+                                className="block h-full w-full overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface-alt)]"
                               >
                                 <img
                                   src={photo.url}
-                                  alt={`صورة مرفقة بالبند ${index + 1}`}
-                                  className="h-20 w-20 object-cover"
+                                  alt={`صورة ${photoIndex + 1} مرفقة بالبند ${index + 1}`}
+                                  className="h-full w-full object-contain"
                                 />
                               </button>
                               <button
                                 type="button"
-                                aria-label="حذف الصورة"
+                                aria-label={`حذف الصورة ${photoIndex + 1} من البند ${index + 1}`}
                                 onClick={() => removePhoto(row, photo)}
                                 className="absolute -top-2 -left-2 flex h-7 w-7 items-center justify-center rounded-full bg-[var(--danger)] text-sm font-bold text-white"
                               >
@@ -1871,7 +2134,7 @@ function PrintSheet(props: {
                               <img
                                 src={photo.url}
                                 alt={`صورة البند ${index + 1}`}
-                                className="h-16 w-16 object-cover"
+                                className="h-20 w-24 bg-white object-contain"
                               />
                             </button>
                           ))}

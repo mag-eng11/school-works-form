@@ -165,7 +165,7 @@ export const Actions = {
 
   addPhoto: defineAction({
     description:
-      "Attaches one photo (base64 JPEG/PNG/WebP) to a saved item row and returns its URL.",
+      "Attaches one photo (base64 JPEG/PNG/WebP) to a saved item row, at most 5 photos per item, and returns its URL.",
     request: z.object({
       itemId: z.number().int().positive(),
       dataBase64: z.string().min(1).max(14_000_000),
