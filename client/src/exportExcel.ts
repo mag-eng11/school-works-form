@@ -1,17 +1,36 @@
 // Formatted .xlsx export for «نموذج أعمال المدرسة».
 //
 // A real Office Open XML workbook is generated here (no spreadsheet
-// library): RTL sheet, navy/sage styling matching the app, wrapped item
-// text, true numeric cells, live Excel formulas for every line total and
-// the grand total, embedded photo thumbnails, frozen header row, filter,
-// and A4-landscape print setup with a repeating header row.
+// library), following the audited layout spec:
+//   sheets, in order: «نموذج العمل», «قاعدة البنود», «البنود الاضافيه»,
+//   «تسعيرة الشركة», «طريقة الاستخدام» — the catalog sheets carry the
+//   same catalog data verbatim (no second pricing is invented; the
+//   «المجال العربي 567,432» pricing does not exist in the source sheet
+//   and that is documented in «طريقة الاستخدام»).
+//   main sheet columns: A اسم البند, B تصنيف الأعمال, C الوحدة,
+//   D الكمية, E صور الأعمال, F سعر الوحدة, G الإجمالي,
+//   H التفاصيل حسب المصدر, I معرف الربط الداخلي (hidden).
+//   school name A3, ministry number B3:C3 (text, zeros kept),
+//   zone D3:E3, district F3:H3, grand total formula in G5,
+//   header row 6, data from row 7, RTL, A3 landscape print with the
+//   header row repeated, live line-total formulas, prices at 2 decimals.
+//   Every attached photo is embedded in column E as a TwoCellAnchor
+//   (Move and Size with Cells), aspect-preserved and centered in its
+//   grid slot inside the cell; the row grows to fit them.
+
+import { CATALOG, type CatalogItem } from "../../server/src/catalog";
 
 export interface ExcelPhoto {
   /** JPEG bytes, base64 without a data: prefix. */
   dataBase64: string;
+  /** Pixel size of the thumbnail, for aspect-preserving placement. */
+  width: number;
+  height: number;
 }
 
 export interface ExcelRow {
+  catalogId: string;
+  source: "contract" | "additional";
   itemNumber: string | null;
   description: string;
   category: string;
@@ -19,8 +38,9 @@ export interface ExcelRow {
   unit: string | null;
   quantity: number | null;
   unitPrice: number | null;
+  heading: boolean;
   photoCount: number;
-  /** Up to 3 thumbnails are embedded; photoCount keeps the true total. */
+  /** All attached photos; every one is embedded. */
   photos: ExcelPhoto[];
 }
 
@@ -33,8 +53,9 @@ export interface ExcelFormData {
   rows: ExcelRow[];
 }
 
-const MAX_THUMBNAILS_PER_ROW = 3;
-const SHEET_NAME = "نموذج أعمال المدرسة";
+const MAIN_SHEET = "نموذج العمل";
+const HEADER_ROW = 6;
+const FIRST_DATA_ROW = HEADER_ROW + 1;
 
 // Palette shared with theme.css.
 const NAVY = "FF16324F";
@@ -58,7 +79,7 @@ function esc(text: string): string {
 }
 
 function colLetter(index: number): string {
-  // 0-based -> A, B, ... (only A..K are used, but keep it general).
+  // 0-based -> A, B, ... (only A..I are used, but keep it general).
   let n = index + 1;
   let out = "";
   while (n > 0) {
@@ -90,7 +111,7 @@ const FONTS = [
   `<font><sz val="11"/><name val="Calibri"/><color rgb="${TEXT_COLOR}"/></font>`, // body
   `<font><b/><sz val="11"/><name val="Calibri"/><color rgb="${TEXT_COLOR}"/></font>`, // body bold
   `<font><b/><sz val="12"/><name val="Calibri"/><color rgb="${WHITE}"/></font>`, // grand total
-  `<font><i/><sz val="10"/><name val="Calibri"/><color rgb="${DIM_COLOR}"/></font>`, // note
+  `<font><sz val="10"/><name val="Calibri"/><color rgb="${DIM_COLOR}"/></font>`, // note
   `<font><b/><sz val="12"/><name val="Calibri"/><color rgb="${TEXT_COLOR}"/></font>`, // school name value
 ];
 
@@ -185,10 +206,44 @@ function cellXml(cell: Cell): string {
     return `<c r="${cell.ref}"${s}><v>${cell.value ?? 0}</v></c>`;
   }
   if (cell.kind === "formula") {
-    return `<c r="${cell.ref}"${s}><f>${esc(cell.formula ?? "")}</f><v>${cell.value ?? 0}</v></c>`;
+    // A formula whose cached result is "" (heading / unpriced row) is
+    // stored as a string result; Excel recalculates on load anyway.
+    if (cell.value === undefined) {
+      return `<c r="${cell.ref}"${s} t="str"><f>${esc(cell.formula ?? "")}</f><v></v></c>`;
+    }
+    return `<c r="${cell.ref}"${s}><f>${esc(cell.formula ?? "")}</f><v>${cell.value}</v></c>`;
   }
   return `<c r="${cell.ref}"${s}/>`;
 }
+
+class SheetBuilder {
+  rowsXml: string[] = [];
+  merges: string[] = [];
+
+  row(rowNum: number, height: number, cells: Cell[]) {
+    this.rowsXml.push(
+      `<row r="${rowNum}" ht="${height}" customHeight="1">${cells.map(cellXml).join("")}</row>`,
+    );
+  }
+}
+
+const textCell = (ref: string, style: number, value: string): Cell => ({
+  ref,
+  style,
+  kind: "text",
+  text: value,
+});
+const blankCell = (ref: string, style: number): Cell => ({
+  ref,
+  style,
+  kind: "blank",
+});
+const numCell = (ref: string, style: number, value: number): Cell => ({
+  ref,
+  style,
+  kind: "number",
+  value,
+});
 
 // ------------------------------------------------------------------- zip
 
@@ -216,7 +271,7 @@ interface ZipEntry {
 }
 
 /** Minimal stored (uncompressed) ZIP — valid for OOXML; JPEG thumbnails
- *  are already compressed and the XML stays modest for ≤50 rows. */
+ *  are already compressed and the XML stays modest for ≤200 rows. */
 function zipStore(entries: ZipEntry[], when: Date): Uint8Array {
   const encoder = new TextEncoder();
   const dosTime =
@@ -292,38 +347,138 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
+// ------------------------------------------------------------ sheet shell
+
+interface ColumnSpec {
+  width: number;
+  hidden?: boolean;
+}
+
+interface SheetSpec {
+  name: string;
+  columns: ColumnSpec[];
+  builder: SheetBuilder;
+  lastRow: number;
+  freezeRows?: number;
+  filterRef?: string;
+  printTitlesRow?: number;
+  printArea?: string;
+  hasDrawing?: boolean;
+}
+
+function sheetXml(spec: SheetSpec): string {
+  const lastCol = colLetter(spec.columns.length - 1);
+  const colsXml = spec.columns
+    .map(
+      (col, i) =>
+        `<col min="${i + 1}" max="${i + 1}" width="${col.width}" customWidth="1"${col.hidden ? ` hidden="1"` : ""}/>`,
+    )
+    .join("");
+  const freeze = spec.freezeRows
+    ? `<pane ySplit="${spec.freezeRows}" topLeftCell="A${spec.freezeRows + 1}" activePane="bottomLeft" state="frozen"/>` +
+      `<selection pane="bottomLeft" activeCell="A${spec.freezeRows + 1}" sqref="A${spec.freezeRows + 1}"/>`
+    : `<selection activeCell="A1" sqref="A1"/>`;
+  return (
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+    `<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>` +
+    `<dimension ref="A1:${lastCol}${spec.lastRow}"/>` +
+    `<sheetViews><sheetView workbookViewId="0" rightToLeft="1" showGridLines="0">${freeze}</sheetView></sheetViews>` +
+    `<sheetFormatPr defaultRowHeight="15"/>` +
+    `<cols>${colsXml}</cols>` +
+    `<sheetData>${spec.builder.rowsXml.join("")}</sheetData>` +
+    (spec.filterRef ? `<autoFilter ref="${spec.filterRef}"/>` : "") +
+    (spec.builder.merges.length > 0
+      ? `<mergeCells count="${spec.builder.merges.length}">${spec.builder.merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>`
+      : "") +
+    `<pageMargins left="0.35" right="0.35" top="0.45" bottom="0.45" header="0.25" footer="0.25"/>` +
+    // paperSize 8 = A3, landscape, fit to width.
+    `<pageSetup paperSize="8" orientation="landscape" fitToWidth="1" fitToHeight="0"/>` +
+    `<headerFooter><oddFooter><C>&amp;P / &amp;N</C></oddFooter></headerFooter>` +
+    (spec.hasDrawing ? `<drawing r:id="rId1"/>` : "") +
+    `</worksheet>`
+  );
+}
+
 // --------------------------------------------------------------- workbook
 
-const COLUMNS = [
-  { header: "م", width: 6 },
-  { header: "رقم البند", width: 11 },
-  { header: "البند", width: 64 },
-  { header: "تصنيف الأعمال", width: 20 },
-  { header: "المصدر", width: 13 },
-  { header: "الوحدة", width: 12 },
-  { header: "الكمية", width: 13 },
-  { header: "سعر الوحدة", width: 16 },
-  { header: "الإجمالي", width: 18 },
-  { header: "عدد الصور", width: 11 },
-  { header: "الصور", width: 30 },
+const MAIN_COLUMNS: ColumnSpec[] = [
+  { width: 62 }, // A اسم البند
+  { width: 20 }, // B تصنيف الأعمال
+  { width: 12 }, // C الوحدة
+  { width: 13 }, // D الكمية
+  { width: 38 }, // E صور الأعمال
+  { width: 16 }, // F سعر الوحدة
+  { width: 18 }, // G الإجمالي
+  { width: 30 }, // H التفاصيل حسب المصدر
+  { width: 16, hidden: true }, // I معرف الربط الداخلي
+];
+const MAIN_HEADERS = [
+  "اسم البند",
+  "تصنيف الأعمال",
+  "الوحدة",
+  "الكمية",
+  "صور الأعمال",
+  "سعر الوحدة",
+  "الإجمالي",
+  "التفاصيل حسب المصدر",
+  "معرف الربط الداخلي",
 ];
 
-const HEADER_ROW = 6;
-const FIRST_DATA_ROW = HEADER_ROW + 1;
+/** Pixel width of column E (Calibri 11: ~7px per width unit + padding). */
+const PHOTO_COL_PX = Math.round(38 * 7 + 5);
+const EMU_PER_PX = 9525;
 
-function descriptionHeight(description: string, hasPhotos: boolean): number {
+interface PhotoSlot {
+  x: number;
+  y: number;
+  boxW: number;
+  boxH: number;
+}
+
+/** Grid layout for a row's photos inside the column-E cell: every photo
+ *  gets a slot, the row height grows to fit the grid (capped at Excel's
+ *  409.5pt row limit by shrinking slots, never by dropping photos). */
+function photoGrid(count: number): { slots: PhotoSlot[]; heightPx: number } {
+  if (count === 0) return { slots: [], heightPx: 0 };
+  const cols = count <= 1 ? 1 : count <= 4 ? 2 : count <= 12 ? 3 : 4;
+  const pad = 4;
+  const gap = 4;
+  const boxW = (PHOTO_COL_PX - pad * 2 - gap * (cols - 1)) / cols;
+  let boxH = boxW * 0.78;
+  const gridRows = Math.ceil(count / cols);
+  let heightPx = pad * 2 + gridRows * boxH + gap * (gridRows - 1);
+  const maxHeightPx = 540; // 405pt, under Excel's row-height cap
+  if (heightPx > maxHeightPx) {
+    boxH = (maxHeightPx - pad * 2 - gap * (gridRows - 1)) / gridRows;
+    heightPx = maxHeightPx;
+  }
+  const slots: PhotoSlot[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    slots.push({
+      x: pad + col * (boxW + gap),
+      y: pad + row * (boxH + gap),
+      boxW,
+      boxH,
+    });
+  }
+  return { slots, heightPx };
+}
+
+function descriptionHeight(description: string, charsPerLine: number): number {
   const lines = description
     .split("\n")
-    .reduce((sum, part) => sum + Math.max(1, Math.ceil(part.length / 58)), 0);
-  const textHeight = Math.min(180, Math.max(30, lines * 17 + 10));
-  return hasPhotos ? Math.max(textHeight, 68) : textHeight;
+    .reduce(
+      (sum, part) => sum + Math.max(1, Math.ceil(part.length / charsPerLine)),
+      0,
+    );
+  return Math.min(409, Math.max(30, lines * 17 + 10));
 }
 
 export function buildXlsx(data: ExcelFormData): Uint8Array {
   const styles = new StyleTable();
-  const hasPhotos = data.rows.some((row) => row.photos.length > 0);
-  const colCount = hasPhotos ? COLUMNS.length : COLUMNS.length - 1;
-  const lastCol = colLetter(colCount - 1);
 
   const titleStyle = styles.id({
     font: 1, fill: 2, border: 0, horizontal: "center", vertical: "center",
@@ -337,8 +492,8 @@ export function buildXlsx(data: ExcelFormData): Uint8Array {
   const metaValueBold = styles.id({
     font: 9, fill: 6, border: 1, horizontal: "right", vertical: "center", wrap: true,
   });
-  const metaNumber = styles.id({
-    font: 3, fill: 6, border: 1, horizontal: "center", vertical: "center",
+  const metaCenter = styles.id({
+    font: 3, fill: 6, border: 1, horizontal: "center", vertical: "center", wrap: true,
   });
   const headerStyle = styles.id({
     font: 4, fill: 2, border: 1, horizontal: "center", vertical: "center", wrap: true,
@@ -362,82 +517,108 @@ export function buildXlsx(data: ExcelFormData): Uint8Array {
       ...extra,
     });
 
-  const rowsXml: string[] = [];
-  const merges: string[] = [];
-
-  const putRow = (
-    rowNum: number,
-    height: number,
-    cells: Cell[],
-  ) => {
-    rowsXml.push(
-      `<row r="${rowNum}" ht="${height}" customHeight="1">${cells.map(cellXml).join("")}</row>`,
-    );
-  };
-  const text = (ref: string, style: number, value: string): Cell => ({
-    ref, style, kind: "text", text: value,
-  });
-  const blank = (ref: string, style: number): Cell => ({
-    ref, style, kind: "blank",
-  });
+  // ---------------------------------------------------------- main sheet
+  const main = new SheetBuilder();
+  const lastDataRow = FIRST_DATA_ROW + data.rows.length - 1;
+  const grandTotal = data.rows.reduce(
+    (sum, row) =>
+      sum +
+      (row.quantity !== null && row.unitPrice !== null
+        ? row.quantity * row.unitPrice
+        : 0),
+    0,
+  );
+  const totalPhotos = data.rows.reduce((sum, row) => sum + row.photoCount, 0);
+  const sumFormula =
+    data.rows.length > 0 ? `SUM(G${FIRST_DATA_ROW}:G${lastDataRow})` : "0";
 
   // Title
-  merges.push(`A1:${lastCol}1`);
-  putRow(1, 38, [
-    text("A1", titleStyle, SHEET_NAME),
-    ...Array.from({ length: colCount - 1 }, (_, i) =>
-      blank(`${colLetter(i + 1)}1`, titleStyle),
+  main.merges.push("A1:I1");
+  main.row(1, 38, [
+    textCell("A1", titleStyle, "نموذج أعمال المدرسة"),
+    ...["B", "C", "D", "E", "F", "G", "H", "I"].map((c) =>
+      blankCell(`${c}1`, titleStyle),
     ),
   ]);
 
-  // School meta block: label (A:B) + value (C:F), label (G:H) + value (I:last)
-  const pad = (n: number) => String(n).padStart(2, "0");
+  // Labels (row 2) and values (row 3) at the audited positions:
+  // school name A3, ministry B3:C3, zone D3:E3, district F3:H3.
+  main.merges.push("B2:C2", "D2:E2", "F2:H2", "B3:C3", "D3:E3", "F3:H3");
+  main.row(2, 24, [
+    textCell("A2", metaLabel, "اسم المدرسة"),
+    textCell("B2", metaLabel, "الرقم الوزاري"),
+    blankCell("C2", metaLabel),
+    textCell("D2", metaLabel, "الزون"),
+    blankCell("E2", metaLabel),
+    textCell("F2", metaLabel, "الحي"),
+    blankCell("G2", metaLabel),
+    blankCell("H2", metaLabel),
+    blankCell("I2", metaLabel),
+  ]);
+  main.row(3, 28, [
+    textCell("A3", metaValueBold, data.schoolName),
+    // Ministry number as text so leading zeros survive.
+    textCell("B3", metaCenter, data.ministryNumber),
+    blankCell("C3", metaValue),
+    textCell("D3", metaCenter, data.zone),
+    blankCell("E3", metaValue),
+    textCell("F3", metaValue, data.district),
+    blankCell("G3", metaValue),
+    blankCell("H3", metaValue),
+    blankCell("I3", metaValue),
+  ]);
+
+  const pad2 = (n: number) => String(n).padStart(2, "0");
   const d = data.exportedAt;
   const dateText =
-    `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}` +
-    ` ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const metaRows: [string, string, string, string | number][] = [
-    ["اسم المدرسة", data.schoolName || "—", "الرقم الوزاري", data.ministryNumber || "—"],
-    ["الزون", data.zone || "—", "الحي", data.district || "—"],
-    ["تاريخ التصدير", dateText, "عدد البنود", data.rows.length],
-  ];
-  metaRows.forEach(([label1, value1, label2, value2], i) => {
-    const r = 2 + i;
-    merges.push(`A${r}:B${r}`, `C${r}:F${r}`, `G${r}:H${r}`, `I${r}:${lastCol}${r}`);
-    const value1Style = i === 0 ? metaValueBold : metaValue;
-    putRow(r, 24, [
-      text(`A${r}`, metaLabel, label1),
-      blank(`B${r}`, metaLabel),
-      text(`C${r}`, value1Style, String(value1)),
-      blank(`D${r}`, metaValue),
-      blank(`E${r}`, metaValue),
-      blank(`F${r}`, metaValue),
-      text(`G${r}`, metaLabel, label2),
-      blank(`H${r}`, metaLabel),
-      typeof value2 === "number"
-        ? { ref: `I${r}`, style: metaNumber, kind: "number", value: value2 }
-        : text(`I${r}`, metaValue, value2),
-      ...Array.from({ length: colCount - 9 }, (_, k) =>
-        blank(`${colLetter(9 + k)}${r}`, metaValue),
-      ),
-    ]);
-  });
+    `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}` +
+    ` ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  main.merges.push("A4:H4");
+  main.row(4, 20, [
+    textCell(
+      "A4",
+      noteStyle,
+      `تاريخ التصدير: ${dateText} · عدد البنود: ${data.rows.length} · البنود والوحدات والأسعار منقولة من الشيت المرجعي كما هي`,
+    ),
+  ]);
 
-  // Spacer
-  putRow(5, 8, []);
+  // Grand total in G5 (live formula), label merged E5:F5.
+  main.merges.push("E5:F5");
+  main.row(5, 28, [
+    blankCell("A5", metaValue),
+    blankCell("B5", metaValue),
+    blankCell("C5", metaValue),
+    blankCell("D5", metaValue),
+    textCell("E5", totalStyle(), "المجموع"),
+    blankCell("F5", totalStyle()),
+    {
+      ref: "G5",
+      style: totalStyle({ numFmt: MONEY_FMT }),
+      kind: "formula",
+      formula: sumFormula,
+      value: grandTotal,
+    },
+    blankCell("H5", metaValue),
+    blankCell("I5", metaValue),
+  ]);
 
-  // Table header
-  putRow(
+  // Table header (row 6)
+  main.row(
     HEADER_ROW,
     34,
-    COLUMNS.slice(0, colCount).map((col, i) =>
-      text(`${colLetter(i)}${HEADER_ROW}`, headerStyle, col.header),
+    MAIN_HEADERS.map((header, i) =>
+      textCell(`${colLetter(i)}${HEADER_ROW}`, headerStyle, header),
     ),
   );
 
-  // Data rows
-  let grandTotal = 0;
-  let totalPhotos = 0;
+  // Data rows (from row 7)
+  const media: {
+    name: string;
+    bytes: Uint8Array;
+    row: number;
+    slot: PhotoSlot;
+    photo: ExcelPhoto;
+  }[] = [];
   data.rows.forEach((row, i) => {
     const r = FIRST_DATA_ROW + i;
     const alt = i % 2 === 1;
@@ -450,96 +631,97 @@ export function buildXlsx(data: ExcelFormData): Uint8Array {
       row.quantity !== null && row.unitPrice !== null
         ? row.quantity * row.unitPrice
         : null;
-    if (lineTotal !== null) grandTotal += lineTotal;
-    totalPhotos += row.photoCount;
+    const details =
+      `المصدر: ${row.sourceLabel}` +
+      (row.itemNumber
+        ? ` | رقم البند: ${row.itemNumber}`
+        : " | بدون رقم في الشيت") +
+      (row.heading ? " | عنوان رئيسي" : "") +
+      (row.photoCount > 0 ? ` | عدد الصور: ${row.photoCount}` : "");
 
-    const cells: Cell[] = [
-      { ref: `A${r}`, style: center, kind: "number", value: i + 1 },
-      text(`B${r}`, center, row.itemNumber ?? "—"),
-      text(`C${r}`, desc, row.description),
-      text(`D${r}`, center, row.category),
-      text(`E${r}`, center, row.sourceLabel),
-      text(`F${r}`, center, row.unit ?? "—"),
-      row.quantity === null
-        ? blank(`G${r}`, qtyStyle)
-        : { ref: `G${r}`, style: qtyStyle, kind: "number", value: row.quantity },
-      row.unitPrice === null
-        ? blank(`H${r}`, money)
-        : { ref: `H${r}`, style: money, kind: "number", value: row.unitPrice },
-      lineTotal === null
-        ? blank(`I${r}`, moneyBold)
-        : {
-            ref: `I${r}`,
-            style: moneyBold,
-            kind: "formula",
-            formula: `IF(OR(G${r}="",H${r}=""),"",G${r}*H${r})`,
-            value: lineTotal,
-          },
-      { ref: `J${r}`, style: center, kind: "number", value: row.photoCount },
-    ];
-    if (hasPhotos) cells.push(blank(`K${r}`, center));
-    putRow(r, descriptionHeight(row.description, row.photos.length > 0), cells);
-  });
-
-  const lastDataRow = FIRST_DATA_ROW + data.rows.length - 1;
-  const totalRow = lastDataRow + 1;
-  merges.push(`A${totalRow}:H${totalRow}`);
-  putRow(totalRow, 28, [
-    text(`A${totalRow}`, totalStyle(), "الإجمالي العام"),
-    ...["B", "C", "D", "E", "F", "G", "H"].map((c) =>
-      blank(`${c}${totalRow}`, totalStyle()),
-    ),
-    {
-      ref: `I${totalRow}`,
-      style: totalStyle({ numFmt: MONEY_FMT }),
-      kind: "formula",
-      formula:
-        data.rows.length > 0
-          ? `SUM(I${FIRST_DATA_ROW}:I${lastDataRow})`
-          : "0",
-      value: grandTotal,
-    },
-    {
-      ref: `J${totalRow}`,
-      style: totalStyle(),
-      kind: "formula",
-      formula:
-        data.rows.length > 0
-          ? `SUM(J${FIRST_DATA_ROW}:J${lastDataRow})`
-          : "0",
-      value: totalPhotos,
-    },
-    ...(hasPhotos ? [blank(`K${totalRow}`, totalStyle())] : []),
-  ]);
-
-  let lastRow = totalRow;
-  if (hasPhotos) {
-    lastRow = totalRow + 2;
-    merges.push(`A${lastRow}:${lastCol}${lastRow}`);
-    putRow(lastRow, 20, [
-      text(
-        `A${lastRow}`,
-        noteStyle,
-        `الصور المرفقة مضمّنة مصغّرة في عمود الصور (حتى ${MAX_THUMBNAILS_PER_ROW} صور لكل بند)، والعدد الكلي لكل بند في عمود «عدد الصور».`,
+    main.row(
+      r,
+      Math.max(
+        descriptionHeight(row.description, 58),
+        photoGrid(row.photos.length).heightPx * 0.75,
       ),
-    ]);
-  }
+      [
+        textCell(`A${r}`, desc, row.description),
+        textCell(`B${r}`, center, row.category),
+        row.unit === null
+          ? blankCell(`C${r}`, center)
+          : textCell(`C${r}`, center, row.unit),
+        row.quantity === null
+          ? blankCell(`D${r}`, qtyStyle)
+          : numCell(`D${r}`, qtyStyle, row.quantity),
+        blankCell(`E${r}`, center),
+        row.unitPrice === null
+          ? blankCell(`F${r}`, money)
+          : numCell(`F${r}`, money, row.unitPrice),
+        {
+          ref: `G${r}`,
+          style: moneyBold,
+          kind: "formula",
+          formula: `IF(OR(D${r}="",F${r}=""),"",D${r}*F${r})`,
+          value: lineTotal === null ? undefined : lineTotal,
+        },
+        textCell(`H${r}`, center, details),
+        textCell(`I${r}`, center, row.catalogId),
+      ],
+    );
 
-  // Embedded thumbnails (drawing part)
-  const media: { name: string; bytes: Uint8Array; row: number; slot: number }[] = [];
-  data.rows.forEach((row, i) => {
-    row.photos.slice(0, MAX_THUMBNAILS_PER_ROW).forEach((photo, slot) => {
+    const grid = photoGrid(row.photos.length);
+    row.photos.forEach((photo, slotIndex) => {
+      const slot = grid.slots[slotIndex];
+      if (!slot) return;
       media.push({
         name: `xl/media/image${media.length + 1}.jpeg`,
         bytes: base64ToBytes(photo.dataBase64),
-        row: FIRST_DATA_ROW + i,
+        row: r,
         slot,
+        photo,
       });
     });
   });
 
-  const EMU_PER_PX = 9525;
-  const thumbPx = 60;
+  // Bottom total row + photo note.
+  const totalRow = Math.max(FIRST_DATA_ROW, lastDataRow + 1);
+  main.merges.push(`A${totalRow}:F${totalRow}`);
+  main.row(totalRow, 28, [
+    textCell(`A${totalRow}`, totalStyle(), "الإجمالي العام"),
+    ...["B", "C", "D", "E", "F"].map((c) =>
+      blankCell(`${c}${totalRow}`, totalStyle()),
+    ),
+    {
+      ref: `G${totalRow}`,
+      style: totalStyle({ numFmt: MONEY_FMT }),
+      kind: "formula",
+      formula: sumFormula,
+      value: grandTotal,
+    },
+    textCell(
+      `H${totalRow}`,
+      totalStyle(),
+      totalPhotos > 0 ? `عدد الصور: ${totalPhotos}` : "",
+    ),
+    blankCell(`I${totalRow}`, totalStyle()),
+  ]);
+  let mainLastRow = totalRow;
+  if (totalPhotos > 0) {
+    mainLastRow = totalRow + 2;
+    main.merges.push(`A${mainLastRow}:H${mainLastRow}`);
+    main.row(mainLastRow, 20, [
+      textCell(
+        `A${mainLastRow}`,
+        noteStyle,
+        "كل الصور المرفقة مضمّنة داخل خلية «صور الأعمال» لكل بند (Move and Size with Cells) مع الحفاظ على نسبة أبعادها.",
+      ),
+    ]);
+  }
+
+  // Embedded photos: TwoCellAnchor (editAs="twoCell" = Move and Size
+  // with Cells), each photo aspect-fitted and centered in its slot
+  // inside the column-E cell of its row.
   const drawingXml =
     media.length === 0
       ? null
@@ -547,58 +729,322 @@ export function buildXlsx(data: ExcelFormData): Uint8Array {
         `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
         media
           .map((img, idx) => {
-            const colOffset = (4 + img.slot * (thumbPx + 4)) * EMU_PER_PX;
+            const scale = Math.min(
+              img.slot.boxW / Math.max(1, img.photo.width),
+              img.slot.boxH / Math.max(1, img.photo.height),
+            );
+            const w = Math.max(1, img.photo.width * scale);
+            const h = Math.max(1, img.photo.height * scale);
+            const x = img.slot.x + (img.slot.boxW - w) / 2;
+            const y = img.slot.y + (img.slot.boxH - h) / 2;
+            const emu = (px: number) => Math.round(px * EMU_PER_PX);
             return (
-              `<xdr:oneCellAnchor><xdr:from><xdr:col>10</xdr:col><xdr:colOff>${colOffset}</xdr:colOff>` +
-              `<xdr:row>${img.row - 1}</xdr:row><xdr:rowOff>${4 * EMU_PER_PX}</xdr:rowOff></xdr:from>` +
-              `<xdr:ext cx="${thumbPx * EMU_PER_PX}" cy="${thumbPx * EMU_PER_PX}"/>` +
+              `<xdr:twoCellAnchor editAs="twoCell">` +
+              `<xdr:from><xdr:col>4</xdr:col><xdr:colOff>${emu(x)}</xdr:colOff>` +
+              `<xdr:row>${img.row - 1}</xdr:row><xdr:rowOff>${emu(y)}</xdr:rowOff></xdr:from>` +
+              `<xdr:to><xdr:col>4</xdr:col><xdr:colOff>${emu(x + w)}</xdr:colOff>` +
+              `<xdr:row>${img.row - 1}</xdr:row><xdr:rowOff>${emu(y + h)}</xdr:rowOff></xdr:to>` +
               `<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${idx + 2}" name="photo-${idx + 1}"/><xdr:cNvPicPr/></xdr:nvPicPr>` +
               `<xdr:blipFill><a:blip r:embed="rId${idx + 1}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>` +
-              `<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${thumbPx * EMU_PER_PX}" cy="${thumbPx * EMU_PER_PX}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>` +
-              `<xdr:clientData/></xdr:oneCellAnchor>`
+              `<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${emu(w)}" cy="${emu(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>` +
+              `<xdr:clientData/></xdr:twoCellAnchor>`
             );
           })
           .join("") +
         `</xdr:wsDr>`;
 
-  const colsXml = COLUMNS.slice(0, colCount)
-    .map(
-      (col, i) =>
-        `<col min="${i + 1}" max="${i + 1}" width="${col.width}" customWidth="1"/>`,
-    )
+  // ------------------------------------------------------- catalog sheets
+  const contractItems = CATALOG.filter((item) => item.source === "contract");
+  const additionalItems = CATALOG.filter(
+    (item) => item.source === "additional",
+  );
+  const sumPrices = (items: CatalogItem[]) =>
+    items.reduce((sum, item) => sum + (item.unitPrice ?? 0), 0);
+
+  function catalogSheet(
+    title: string,
+    items: CatalogItem[],
+  ): { builder: SheetBuilder; lastRow: number; dataFirst: number; dataLast: number } {
+    const builder = new SheetBuilder();
+    builder.merges.push("A1:G1");
+    builder.row(1, 34, [
+      textCell("A1", titleStyle, title),
+      ...["B", "C", "D", "E", "F", "G"].map((c) =>
+        blankCell(`${c}1`, titleStyle),
+      ),
+    ]);
+    const headers = [
+      "معرف الربط",
+      "رقم البند",
+      "تصنيف الأعمال",
+      "وصف البند",
+      "الوحدة",
+      "الكمية الأصلية",
+      "السعر الإفرادي",
+    ];
+    builder.row(
+      2,
+      30,
+      headers.map((header, i) =>
+        textCell(`${colLetter(i)}2`, headerStyle, header),
+      ),
+    );
+    items.forEach((item, i) => {
+      const r = 3 + i;
+      const alt = i % 2 === 1;
+      const center = bodyStyle(alt);
+      const desc = bodyStyle(alt, { horizontal: "right" });
+      const money = bodyStyle(alt, { numFmt: MONEY_FMT });
+      builder.row(r, descriptionHeight(item.description, 66), [
+        textCell(`A${r}`, center, item.id),
+        item.number === null
+          ? blankCell(`B${r}`, center)
+          : textCell(`B${r}`, center, item.number),
+        textCell(`C${r}`, center, item.category),
+        textCell(`D${r}`, desc, item.description),
+        item.unit === null
+          ? blankCell(`E${r}`, center)
+          : textCell(`E${r}`, center, item.unit),
+        item.heading
+          ? blankCell(`F${r}`, center)
+          : numCell(`F${r}`, center, 1),
+        item.unitPrice === null
+          ? blankCell(`G${r}`, money)
+          : numCell(`G${r}`, money, item.unitPrice),
+      ]);
+    });
+    const dataFirst = 3;
+    const dataLast = 2 + items.length;
+    const totalR = dataLast + 1;
+    builder.merges.push(`A${totalR}:F${totalR}`);
+    builder.row(totalR, 26, [
+      textCell(`A${totalR}`, totalStyle(), "مجموع أسعار الوحدة"),
+      ...["B", "C", "D", "E", "F"].map((c) =>
+        blankCell(`${c}${totalR}`, totalStyle()),
+      ),
+      {
+        ref: `G${totalR}`,
+        style: totalStyle({ numFmt: MONEY_FMT }),
+        kind: "formula",
+        formula: `SUM(G${dataFirst}:G${dataLast})`,
+        value: sumPrices(items),
+      },
+    ]);
+    return { builder, lastRow: totalR, dataFirst, dataLast };
+  }
+
+  const baseSheet = catalogSheet(
+    "قاعدة البنود — البنود التعاقدية (بنود الإصلاحات)",
+    contractItems,
+  );
+  const additionalSheet = catalogSheet(
+    "البنود الاضافيه — الأعمال الإضافية IFM",
+    additionalItems,
+  );
+  const catalogColumns: ColumnSpec[] = [
+    { width: 14 },
+    { width: 11 },
+    { width: 20 },
+    { width: 70 },
+    { width: 12 },
+    { width: 14 },
+    { width: 16 },
+  ];
+
+  // ------------------------------------------------------ pricing sheet
+  // Same catalog pricing as the source sheet — no second pricing exists
+  // in the source, so none is invented here.
+  const pricing = new SheetBuilder();
+  pricing.merges.push("A1:F1", "A2:F2");
+  pricing.row(1, 34, [
+    textCell("A1", titleStyle, "تسعيرة الشركة"),
+    ...["B", "C", "D", "E", "F"].map((c) => blankCell(`${c}1`, titleStyle)),
+  ]);
+  pricing.row(2, 42, [
+    textCell(
+      "A2",
+      noteStyle,
+      "الأسعار أدناه هي أسعار الشيت المرجعي نفسه كما هي (البنود التعاقدية والبنود الإضافية IFM باسم مقدم الخدمات XXXX في الشيت). لا توجد في الشيت المصدر تسعيرة ثانية، فلم تُخترع أي تسعيرة أخرى.",
+    ),
+  ]);
+  const pricingHeaders = [
+    "معرف الربط",
+    "المصدر",
+    "رقم البند",
+    "وصف البند",
+    "الوحدة",
+    "السعر الإفرادي",
+  ];
+  pricing.row(
+    3,
+    30,
+    pricingHeaders.map((header, i) =>
+      textCell(`${colLetter(i)}3`, headerStyle, header),
+    ),
+  );
+  CATALOG.forEach((item, i) => {
+    const r = 4 + i;
+    const alt = i % 2 === 1;
+    const center = bodyStyle(alt);
+    const desc = bodyStyle(alt, { horizontal: "right" });
+    const money = bodyStyle(alt, { numFmt: MONEY_FMT });
+    pricing.row(r, descriptionHeight(item.description, 66), [
+      textCell(`A${r}`, center, item.id),
+      textCell(
+        `B${r}`,
+        center,
+        item.source === "contract" ? "تعاقدي" : "إضافي IFM",
+      ),
+      item.number === null
+        ? blankCell(`C${r}`, center)
+        : textCell(`C${r}`, center, item.number),
+      textCell(`D${r}`, desc, item.description),
+      item.unit === null
+        ? blankCell(`E${r}`, center)
+        : textCell(`E${r}`, center, item.unit),
+      item.unitPrice === null
+        ? blankCell(`F${r}`, money)
+        : numCell(`F${r}`, money, item.unitPrice),
+    ]);
+  });
+  const pricingFirst = 4;
+  const pricingLast = 3 + CATALOG.length;
+  const pricingTotals: [string, string, number][] = [
+    [
+      "مجموع أسعار البنود التعاقدية",
+      `SUMIF(B${pricingFirst}:B${pricingLast},"تعاقدي",F${pricingFirst}:F${pricingLast})`,
+      sumPrices(contractItems),
+    ],
+    [
+      "مجموع أسعار البنود الإضافية IFM",
+      `SUMIF(B${pricingFirst}:B${pricingLast},"إضافي IFM",F${pricingFirst}:F${pricingLast})`,
+      sumPrices(additionalItems),
+    ],
+    [
+      "المجموع الكلي لأسعار الوحدة",
+      `SUM(F${pricingFirst}:F${pricingLast})`,
+      sumPrices(CATALOG),
+    ],
+  ];
+  pricingTotals.forEach(([label, formula, value], i) => {
+    const r = pricingLast + 1 + i;
+    pricing.merges.push(`A${r}:E${r}`);
+    pricing.row(r, 26, [
+      textCell(`A${r}`, totalStyle(), label),
+      ...["B", "C", "D", "E"].map((c) => blankCell(`${c}${r}`, totalStyle())),
+      {
+        ref: `F${r}`,
+        style: totalStyle({ numFmt: MONEY_FMT }),
+        kind: "formula",
+        formula,
+        value,
+      },
+    ]);
+  });
+  const pricingLastRow = pricingLast + pricingTotals.length;
+
+  // -------------------------------------------------------- usage sheet
+  const usage = new SheetBuilder();
+  usage.merges.push("A1:A1");
+  usage.row(1, 34, [textCell("A1", titleStyle, "طريقة الاستخدام")]);
+  const usageLines = [
+    "ورقة «نموذج العمل» هي النموذج المعبّأ: اسم المدرسة في A3، الرقم الوزاري في B3:C3 (نص يحفظ الأصفار)، الزون في D3:E3، الحي في F3:H3، والمجموع في G5 بصيغة حية تجمع إجماليات البنود.",
+    "رأس الجدول في الصف 6 والبنود تبدأ من الصف 7: A اسم البند، B تصنيف الأعمال، C الوحدة، D الكمية، E صور الأعمال، F سعر الوحدة، G الإجمالي (صيغة حية = الكمية × سعر الوحدة)، H التفاصيل حسب المصدر، I معرف الربط الداخلي (عمود مخفي يميّز كل بند عن مشابهه).",
+    "الكمية تُكتب يدويًا وتقبل الأعشار (12.5) وفاصلة الآلاف (1,000 تعني ألفًا) والأرقام العربية؛ الكمية الصفرية أو السالبة أو الفارغة تُرفض قبل الحفظ والتصدير.",
+    "كل الصور المرفقة بكل بند مضمّنة داخل خلية «صور الأعمال» بلا حد لعددها، مرتبطة بالخلية (Move and Size with Cells) مع الحفاظ على نسبة أبعادها وتوسيطها، ويزيد ارتفاع الصف عند الحاجة.",
+    "ورقتا «قاعدة البنود» و«البنود الاضافيه» تحملان بنود الشيت المرجعي كاملة كما هي: 49 بندًا تعاقديًا و35 صفًا إضافيًا IFM (منها عنوانان بلا سعر)، بأرقامها وتصنيفاتها وأوصافها ووحداتها وأسعارها دون أي تعديل أو اختصار.",
+    "ورقة «تسعيرة الشركة» تحمل أسعار الشيت المرجعي نفسه: مجموع أسعار البنود التعاقدية 480,535.00 ومجموع أسعار البنود الإضافية IFM ‏472,860.00.",
+    "تنبيه موثّق (BLOCKED): تسعيرة «شركة مجموعة المجال العربي» بمجموع 567,432.00 غير موجودة في الشيت المصدر المسلّم، فلم تُخترع ولم تُدرج؛ أرفق ملف التسعيرة المعتمد لإضافتها.",
+    "تنبيه موثّق (BLOCKED): ملف School-Photos.xlsx المرجعي لشكل المصنف لم يُرفق، فبُني التصدير على المواصفات المكتوبة وورقة «نموذج العمل» في الشيت الأصلي؛ أرفقه لمطابقة بصرية كاملة معه.",
+    "الطباعة: A3 أفقي، اتجاه من اليمين لليسار، ورأس الجدول يتكرر في كل صفحة. الملف XLSX بلا ماكرو.",
+  ];
+  usageLines.forEach((line, i) => {
+    usage.row(i + 2, Math.max(30, Math.ceil(line.length / 105) * 20 + 8), [
+      textCell(`A${i + 2}`, bodyStyle(i % 2 === 1, { horizontal: "right" }), line),
+    ]);
+  });
+  const usageLastRow = usageLines.length + 1;
+
+  // ------------------------------------------------------------ assemble
+  const sheets: SheetSpec[] = [
+    {
+      name: MAIN_SHEET,
+      columns: MAIN_COLUMNS,
+      builder: main,
+      lastRow: mainLastRow,
+      freezeRows: HEADER_ROW,
+      filterRef:
+        data.rows.length > 0
+          ? `A${HEADER_ROW}:H${lastDataRow}`
+          : undefined,
+      printTitlesRow: HEADER_ROW,
+      printArea: `$A$1:$H$${mainLastRow}`,
+      hasDrawing: drawingXml !== null,
+    },
+    {
+      name: "قاعدة البنود",
+      columns: catalogColumns,
+      builder: baseSheet.builder,
+      lastRow: baseSheet.lastRow,
+      freezeRows: 2,
+      filterRef: `A2:G${baseSheet.dataLast}`,
+      printTitlesRow: 2,
+      printArea: `$A$1:$G$${baseSheet.lastRow}`,
+    },
+    {
+      name: "البنود الاضافيه",
+      columns: catalogColumns,
+      builder: additionalSheet.builder,
+      lastRow: additionalSheet.lastRow,
+      freezeRows: 2,
+      filterRef: `A2:G${additionalSheet.dataLast}`,
+      printTitlesRow: 2,
+      printArea: `$A$1:$G$${additionalSheet.lastRow}`,
+    },
+    {
+      name: "تسعيرة الشركة",
+      columns: [
+        { width: 14 },
+        { width: 14 },
+        { width: 11 },
+        { width: 70 },
+        { width: 12 },
+        { width: 16 },
+      ],
+      builder: pricing,
+      lastRow: pricingLastRow,
+      freezeRows: 3,
+      filterRef: `A3:F${pricingLast}`,
+      printTitlesRow: 3,
+      printArea: `$A$1:$F$${pricingLastRow}`,
+    },
+    {
+      name: "طريقة الاستخدام",
+      columns: [{ width: 118 }],
+      builder: usage,
+      lastRow: usageLastRow,
+      printArea: `$A$1:$A$${usageLastRow}`,
+    },
+  ];
+
+  const definedNames = sheets
+    .map((sheet, i) => {
+      const quoted = `'${sheet.name.replace(/'/g, "''")}'`;
+      const titles = sheet.printTitlesRow
+        ? `<definedName name="_xlnm.Print_Titles" localSheetId="${i}">${quoted}!$${sheet.printTitlesRow}:$${sheet.printTitlesRow}</definedName>`
+        : "";
+      const area = sheet.printArea
+        ? `<definedName name="_xlnm.Print_Area" localSheetId="${i}">${quoted}!${sheet.printArea}</definedName>`
+        : "";
+      return titles + area;
+    })
     .join("");
 
-  const sheetXml =
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-    `<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>` +
-    `<dimension ref="A1:${lastCol}${lastRow}"/>` +
-    `<sheetViews><sheetView workbookViewId="0" rightToLeft="1" showGridLines="0">` +
-    `<pane ySplit="${HEADER_ROW}" topLeftCell="A${FIRST_DATA_ROW}" activePane="bottomLeft" state="frozen"/>` +
-    `<selection pane="bottomLeft" activeCell="A${FIRST_DATA_ROW}" sqref="A${FIRST_DATA_ROW}"/>` +
-    `</sheetView></sheetViews>` +
-    `<sheetFormatPr defaultRowHeight="15"/>` +
-    `<cols>${colsXml}</cols>` +
-    `<sheetData>${rowsXml.join("")}</sheetData>` +
-    (data.rows.length > 0
-      ? `<autoFilter ref="A${HEADER_ROW}:${lastCol}${lastDataRow}"/>`
-      : "") +
-    `<mergeCells count="${merges.length}">${merges.map((m) => `<mergeCell ref="${m}"/>`).join("")}</mergeCells>` +
-    `<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>` +
-    `<pageMargins left="0.35" right="0.35" top="0.45" bottom="0.45" header="0.25" footer="0.25"/>` +
-    `<headerFooter><oddFooter><C>&amp;P / &amp;N</C></oddFooter></headerFooter>` +
-    (drawingXml ? `<drawing r:id="rId1"/>` : "") +
-    `</worksheet>`;
-
-  const quotedSheet = `'${SHEET_NAME.replace(/'/g, "''")}'`;
   const workbookXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-    `<sheets><sheet name="${esc(SHEET_NAME)}" sheetId="1" r:id="rId1"/></sheets>` +
-    `<definedNames>` +
-    `<definedName name="_xlnm.Print_Titles" localSheetId="0">${quotedSheet}!$${HEADER_ROW}:$${HEADER_ROW}</definedName>` +
-    `<definedName name="_xlnm.Print_Area" localSheetId="0">${quotedSheet}!$A$1:$${lastCol}$${lastRow}</definedName>` +
-    `</definedNames>` +
+    `<sheets>${sheets.map((sheet, i) => `<sheet name="${esc(sheet.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets>` +
+    `<definedNames>${definedNames}</definedNames>` +
     `<calcPr fullCalcOnLoad="1"/>` +
     `</workbook>`;
 
@@ -611,8 +1057,13 @@ export function buildXlsx(data: ExcelFormData): Uint8Array {
       ? `<Default Extension="jpeg" ContentType="image/jpeg"/>`
       : "") +
     `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-    `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-    `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+    sheets
+      .map(
+        (_, i) =>
+          `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`,
+      )
+      .join("") +
+    `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.styles+xml"/>` +
     (drawingXml
       ? `<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`
       : "") +
@@ -629,15 +1080,20 @@ export function buildXlsx(data: ExcelFormData): Uint8Array {
   const workbookRels =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-    `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-    `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
+    sheets
+      .map(
+        (_, i) =>
+          `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`,
+      )
+      .join("") +
+    `<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
     `</Relationships>`;
 
   const iso = data.exportedAt.toISOString().replace(/\.\d+Z$/, "Z");
   const coreProps =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">` +
-    `<dc:title>${esc(SHEET_NAME)}${data.schoolName ? ` — ${esc(data.schoolName)}` : ""}</dc:title>` +
+    `<dc:title>نموذج أعمال المدرسة${data.schoolName ? ` — ${esc(data.schoolName)}` : ""}</dc:title>` +
     `<dc:creator>نموذج أعمال المدرسة</dc:creator>` +
     `<dcterms:created xsi:type="dcterms:W3CDTF">${iso}</dcterms:created>` +
     `<dcterms:modified xsi:type="dcterms:W3CDTF">${iso}</dcterms:modified>` +
@@ -651,7 +1107,10 @@ export function buildXlsx(data: ExcelFormData): Uint8Array {
     { name: "xl/workbook.xml", bytes: encoder.encode(workbookXml) },
     { name: "xl/_rels/workbook.xml.rels", bytes: encoder.encode(workbookRels) },
     { name: "xl/styles.xml", bytes: encoder.encode(styles.xml()) },
-    { name: "xl/worksheets/sheet1.xml", bytes: encoder.encode(sheetXml) },
+    ...sheets.map((sheet, i) => ({
+      name: `xl/worksheets/sheet${i + 1}.xml`,
+      bytes: encoder.encode(sheetXml(sheet)),
+    })),
   ];
 
   if (drawingXml) {

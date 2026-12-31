@@ -10,9 +10,44 @@
 // these actions or the UI. See README.md.
 
 import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
+import { CATALOG } from "./catalog";
 import { createFormRepository } from "./repository";
 
-const MAX_ITEMS = 50; // mirrors the sheet's 50-row table (A7:A56)
+const MAX_ITEMS = 200;
+
+const CATALOG_BY_ID = new Map(CATALOG.map((item) => [item.id, item]));
+
+/** Every saved row must match the catalog item its catalogId names —
+ *  source, number, category, description, unit and unit price exactly.
+ *  A drifted or tampered price/description is rejected, never stored. */
+function assertRowsMatchCatalog(
+  items: {
+    catalogId: string;
+    source: "contract" | "additional";
+    itemNumber: string | null;
+    category: string;
+    description: string;
+    unit: string | null;
+    unitPrice: number | null;
+  }[],
+) {
+  for (const item of items) {
+    const catalogItem = CATALOG_BY_ID.get(item.catalogId);
+    if (
+      !catalogItem ||
+      catalogItem.source !== item.source ||
+      catalogItem.number !== item.itemNumber ||
+      catalogItem.category !== item.category ||
+      catalogItem.description !== item.description ||
+      catalogItem.unit !== item.unit ||
+      catalogItem.unitPrice !== item.unitPrice
+    ) {
+      throw new Error(
+        `بيانات البند ${item.catalogId} لا تطابق الكتالوج المعتمد، أعد اختيار البند من البحث ثم احفظ`,
+      );
+    }
+  }
+}
 
 const itemInput = z.object({
   clientKey: z.string().min(1).max(64),
@@ -94,7 +129,7 @@ export const Actions = {
 
   saveForm: defineAction({
     description:
-      "Creates or updates a form and its item rows (max 50), preserving existing row ids so attached photos stay linked; removed rows lose their photos. Returns the form id and the clientKey-to-row-id mapping.",
+      "Creates or updates a form and its item rows (max 200), rejecting any row whose data does not exactly match its catalog item, preserving existing row ids so attached photos stay linked; removed rows lose their photos. Returns the form id and the clientKey-to-row-id mapping.",
     request: z.object({
       id: z.number().int().positive().nullable(),
       schoolName: z.string().trim().max(160),
@@ -110,6 +145,7 @@ export const Actions = {
       ),
     }),
     async handler(ctx, args) {
+      assertRowsMatchCatalog(args.items);
       const result = await createFormRepository(ctx).saveForm(args);
       ctx.invalidateQueries();
       return result;

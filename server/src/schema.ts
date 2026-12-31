@@ -1,7 +1,7 @@
 // Drizzle schema for «نموذج أعمال المدرسة».
 //
 // A saved form holds the school fields from the sheet (اسم المدرسة، الرقم
-// الوزاري، الزون، الحي) plus up to 50 item rows. Each row snapshots the
+// الوزاري، الزون، الحي) plus up to 200 item rows. Each row snapshots the
 // catalog item it came from (number, category, description, unit, unit
 // price) so a saved form stays exactly as filled even if the catalog is
 // later replaced. Photos live in blob storage; only their keys are here.

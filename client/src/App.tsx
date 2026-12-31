@@ -9,12 +9,12 @@ import { SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client"
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
-import { CATALOG, type CatalogItem, type CatalogSource } from "./catalog";
+import { CATALOG, type CatalogItem, type CatalogSource } from "../../server/src/catalog";
 import { SCHOOLS, type SchoolOption } from "./schools";
 import { buildXlsx, XLSX_MIME, type ExcelPhoto } from "./exportExcel";
 
 const FIELDS = actionFields<typeof Actions>();
-const MAX_ITEMS = 50;
+const MAX_ITEMS = 200;
 
 setFailureNoticeText(
   () => "صار خطأ أثناء الحفظ، تحقق من الاتصال وحاول مرة ثانية",
@@ -61,6 +61,11 @@ function normalize(text: string): string {
     .replace(/ى/g, "ي")
     .replace(/ؤ/g, "و")
     .replace(/ئ/g, "ي")
+    // Square-metre spellings all fold together: the sheet stores «²م»,
+    // the UI displays «م²», and users may type «م2» — one canonical form.
+    .replace(/²م|م²/g, "م2")
+    .replace(/²/g, "2")
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
     .toLowerCase()
     .trim();
 }
@@ -82,12 +87,24 @@ function searchCatalog(query: string, filter: string): CatalogItem[] {
     return item.category === filter;
   });
   if (tokens.length === 0) return pool.map(({ item }) => item);
+  // An exact item-number query («24», «1.1») puts the item(s) carrying
+  // that exact number first, ahead of partial matches inside texts.
+  const exactNumber =
+    tokens.length === 1 && /^\d+(\.\d+)?$/.test(tokens[0] ?? "")
+      ? tokens[0]
+      : null;
   const scored: { item: CatalogItem; score: number }[] = [];
   for (const entry of pool) {
     if (!tokens.every((token) => entry.haystack.includes(token))) continue;
     const first = tokens[0] ?? "";
     const pos = entry.descNorm.indexOf(first);
-    scored.push({ item: entry.item, score: pos === -1 ? 9999 : pos });
+    const score =
+      exactNumber !== null && entry.item.number === exactNumber
+        ? -1
+        : pos === -1
+          ? 9999
+          : pos;
+    scored.push({ item: entry.item, score });
   }
   scored.sort((a, b) => a.score - b.score);
   return scored.map(({ item }) => item);
@@ -179,13 +196,26 @@ function unitLabel(unit: string | null): string {
   return unit === "²م" ? "م²" : unit;
 }
 
+/** Strict quantity parsing. Decimals («12.5», «12,5», «٧٫٢٥») and
+ *  thousands separators («1,000» = 1000, «1,000.5») are accepted;
+ *  anything else («12abc», «1.2.3», «1e2», empty) is NaN so callers
+ *  reject it instead of silently reading a prefix. A comma followed
+ *  by exactly three digits in valid grouping is a thousands separator;
+ *  a comma with any other digit count is a decimal comma. */
 function parseQty(text: string): number {
-  const normalized = text
+  const cleaned = text
     .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
     .replace(/٫/g, ".")
-    .replace(/,/g, ".")
+    .replace(/٬/g, ",")
     .trim();
-  const value = Number.parseFloat(normalized);
+  let normalized: string | null = null;
+  if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
+    normalized = cleaned.replace(/,/g, ""); // thousands separators
+  } else if (/^-?\d+([.,]\d+)?$/.test(cleaned)) {
+    normalized = cleaned.replace(",", "."); // plain or decimal comma
+  }
+  if (normalized === null) return NaN;
+  const value = Number(normalized);
   return Number.isFinite(value) ? value : NaN;
 }
 
@@ -207,8 +237,9 @@ async function preparePhoto(
 }
 
 /** Small JPEG thumbnail (max 320px) of an attached photo for the Excel
- *  export; returns null when the photo cannot be read, so one bad photo
- *  never breaks the whole file. */
+ *  export, with its pixel size so the export can keep the aspect ratio;
+ *  returns null when the photo cannot be read (the caller warns the
+ *  user instead of dropping it silently). */
 async function photoThumbnail(url: string): Promise<ExcelPhoto | null> {
   try {
     const response = await fetch(url);
@@ -223,7 +254,9 @@ async function photoThumbnail(url: string): Promise<ExcelPhoto | null> {
     context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     bitmap.close();
     const dataBase64 = canvas.toDataURL("image/jpeg", 0.8).split(",")[1];
-    return dataBase64 ? { dataBase64 } : null;
+    return dataBase64
+      ? { dataBase64, width: canvas.width, height: canvas.height }
+      : null;
   } catch {
     return null;
   }
@@ -289,6 +322,9 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [addQty, setAddQty] = useState<Record<string, string>>({});
   const [lastAdded, setLastAdded] = useState<string | null>(null);
+  // clientKey of the row whose item is being replaced from search results;
+  // the row keeps its position, quantity and photos.
+  const [replacingKey, setReplacingKey] = useState<string | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
   function showToast(kind: "ok" | "err", text: string) {
@@ -351,6 +387,10 @@ export function App() {
   }
 
   function addItem(item: CatalogItem) {
+    if (replacingKey !== null) {
+      replaceRowItem(replacingKey, item);
+      return;
+    }
     if (rows.length >= MAX_ITEMS) {
       showToast("err", `الحد الأقصى ${MAX_ITEMS} بندًا في النموذج الواحد`);
       return;
@@ -380,6 +420,13 @@ export function App() {
       },
     ]);
     touch();
+    // The add-quantity resets to 1 so re-adding the same item never
+    // silently reuses the previous quantity.
+    setAddQty((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
     // Search text and results stay exactly as they are so the next item
     // can be picked straight away; feedback is a small line in the panel.
     setLastAdded(
@@ -387,6 +434,49 @@ export function App() {
         ? `أُضيف العنوان «${item.description.slice(0, 45)}»`
         : `أُضيف بند ${item.number ?? ""} بكمية ${fmt(qty)} ${unitLabel(item.unit)}`,
     );
+  }
+
+  /** Swap the catalog item inside an existing row: position, quantity,
+   *  photos and the saved row id all stay; category/unit/price/source
+   *  update to the new item. */
+  function replaceRowItem(clientKey: string, item: CatalogItem) {
+    const index = rows.findIndex((r) => r.clientKey === clientKey);
+    if (index === -1) {
+      setReplacingKey(null);
+      return;
+    }
+    setRows((prev) =>
+      prev.map((r) =>
+        r.clientKey === clientKey
+          ? {
+              ...r,
+              catalogId: item.id,
+              source: item.source,
+              itemNumber: item.number,
+              category: item.category,
+              description: item.description,
+              unit: item.unit,
+              unitPrice: item.unitPrice,
+              heading: item.heading === true,
+            }
+          : r,
+      ),
+    );
+    touch();
+    setReplacingKey(null);
+    setLastAdded(
+      `استُبدل بند الصف ${index + 1} بـ${item.heading ? "العنوان" : `بند ${item.number ?? ""}`} وبقيت الكمية والصور كما هي`,
+    );
+    showToast("ok", `استُبدل بند الصف ${index + 1} وبقيت كميته وصوره`);
+  }
+
+  function startReplace(row: RowState) {
+    setReplacingKey(row.clientKey);
+    setLastAdded(null);
+    document
+      .getElementById("item-search")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    document.getElementById("item-search")?.focus({ preventScroll: true });
   }
 
   function removeRow(row: RowState) {
@@ -462,15 +552,30 @@ export function App() {
   });
 
   function removePhoto(row: RowState, photo: PhotoState) {
-    setRows((prev) =>
-      prev.map((r) =>
-        r.clientKey === row.clientKey
-          ? { ...r, photos: r.photos.filter((p) => p.key !== photo.key) }
-          : r,
-      ),
-    );
-    if (photo.id !== null) deletePhotoMutation.mutate(photo.id);
-    else touch();
+    const doRemove = () => {
+      setRows((prev) =>
+        prev.map((r) =>
+          r.clientKey === row.clientKey
+            ? { ...r, photos: r.photos.filter((p) => p.key !== photo.key) }
+            : r,
+        ),
+      );
+      touch();
+      if (photo.id !== null) deletePhotoMutation.mutate(photo.id);
+    };
+    // A saved photo is deleted from the server immediately and cannot
+    // be recovered by closing without saving — confirm first. A photo
+    // not saved yet only leaves the form, so it goes without asking.
+    if (photo.id !== null) {
+      setConfirm({
+        title: "حذف الصورة؟",
+        body: "هذه الصورة محفوظة، وحذفها نهائي من الخادم ولا يمكن التراجع عنه حتى لو أغلقت الصفحة دون حفظ.",
+        actionLabel: "حذف الصورة نهائيًا",
+        onConfirm: doRemove,
+      });
+    } else {
+      doRemove();
+    }
   }
 
   async function save() {
@@ -584,6 +689,7 @@ export function App() {
     setSchoolFillNote("");
     setQuery("");
     setFilter("all");
+    setReplacingKey(null);
   }
 
   function newForm() {
@@ -637,6 +743,7 @@ export function App() {
       setSchoolFillNote("");
       setDirty(false);
       setShowSaved(false);
+      setReplacingKey(null);
       showToast("ok", "فُتح النموذج المحفوظ");
     } catch {
       showToast("err", "تعذّر فتح النموذج");
@@ -659,47 +766,85 @@ export function App() {
 
   async function exportExcel() {
     if (rows.length === 0 || exporting) return;
+    // Same quantity check as saving: zero/negative/blank/invalid never
+    // leaves in an exported file silently.
+    const invalidIndex = rows.findIndex(
+      (row) => !row.heading && !(parseQty(row.quantity) > 0),
+    );
+    if (invalidIndex !== -1) {
+      showToast(
+        "err",
+        `كمية البند ${invalidIndex + 1} غير صحيحة (صفر أو فارغة أو غير رقمية)، صحّحها ثم صدّر`,
+      );
+      document
+        .getElementById(`qty-${rows[invalidIndex]?.clientKey}`)
+        ?.focus();
+      return;
+    }
     setExporting(true);
     try {
+      let photoFailures = 0;
       const excelRows = await Promise.all(
         rows.map(async (row) => {
-          const thumbs = (
-            await Promise.all(
-              row.photos.slice(0, 3).map((photo) => photoThumbnail(photo.url)),
-            )
-          ).filter((thumb): thumb is ExcelPhoto => thumb !== null);
+          // Every attached photo is embedded, no per-row cap.
+          const thumbs = await Promise.all(
+            row.photos.map((photo) => photoThumbnail(photo.url)),
+          );
+          const okThumbs = thumbs.filter(
+            (thumb): thumb is ExcelPhoto => thumb !== null,
+          );
+          photoFailures += thumbs.length - okThumbs.length;
           const qty = parseQty(row.quantity);
           return {
+            catalogId: row.catalogId,
+            source: row.source,
             itemNumber: row.itemNumber,
             description: row.description,
             category: row.category,
             sourceLabel: row.source === "contract" ? "تعاقدي" : "إضافي IFM",
-            unit: row.unit ? unitLabel(row.unit) : null,
-            quantity: row.heading || Number.isNaN(qty) ? null : qty,
+            // Unit exported verbatim as stored in the sheet («²م»).
+            unit: row.unit,
+            quantity: row.heading ? null : qty,
             unitPrice: row.unitPrice,
+            heading: row.heading,
             photoCount: row.photos.length,
-            photos: thumbs,
+            photos: okThumbs,
           };
         }),
       );
-      const bytes = buildXlsx({
-        schoolName: schoolName.trim(),
-        ministryNumber: ministryNumber.trim(),
-        zone: zone.trim(),
-        district: district.trim(),
-        exportedAt: new Date(),
-        rows: excelRows,
-      });
-      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: XLSX_MIME });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      const safeName =
-        schoolName.trim().replace(/[\\/:*?"<>|]/g, "").trim() || "المدرسة";
-      link.href = url;
-      link.download = `نموذج-أعمال-${safeName}.xlsx`;
-      link.click();
-      URL.revokeObjectURL(url);
-      showToast("ok", "نُزّل ملف Excel منسّق (.xlsx) للنموذج");
+      const download = () => {
+        const bytes = buildXlsx({
+          schoolName: schoolName.trim(),
+          ministryNumber: ministryNumber.trim(),
+          zone: zone.trim(),
+          district: district.trim(),
+          exportedAt: new Date(),
+          rows: excelRows,
+        });
+        const blob = new Blob([bytes.buffer as ArrayBuffer], {
+          type: XLSX_MIME,
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        const safeName =
+          schoolName.trim().replace(/[\\/:*?"<>|]/g, "").trim() || "المدرسة";
+        link.href = url;
+        link.download = `نموذج-أعمال-${safeName}.xlsx`;
+        link.click();
+        URL.revokeObjectURL(url);
+        showToast("ok", "نُزّل ملف Excel منسّق (.xlsx) للنموذج");
+      };
+      if (photoFailures > 0) {
+        // A corrupted/unreadable photo is never dropped silently.
+        setConfirm({
+          title: "صور تعذّرت قراءتها",
+          body: `تعذّرت قراءة ${photoFailures} صورة مرفقة، ولن تظهر في ملف Excel. تصدّر الملف بدونها؟`,
+          actionLabel: "تصدير بدونها",
+          onConfirm: download,
+        });
+      } else {
+        download();
+      }
     } catch {
       showToast("err", "تعذّر إنشاء ملف Excel، حاول مرة ثانية");
     } finally {
@@ -1059,11 +1204,33 @@ export function App() {
         <div className="lg:grid lg:grid-cols-[minmax(350px,430px)_1fr] lg:items-start lg:gap-6">
         {/* Item search — stays in place with its results while items are added */}
         <section aria-label="بحث البنود وإضافتها" className="mt-6 lg:sticky lg:top-4">
-          <h2 className="text-lg font-bold">إضافة بند</h2>
-          <p className="mt-1 text-sm text-[var(--dim)]">
-اكتب الكمية يدويًا (تقبل الأعشار مثل 12.5) ثم «إضافة» — البحث
-            ونتائجه يبقيان ظاهرين عشان تختار البند اللي بعده مباشرة.
-          </p>
+          <h2 className="text-lg font-bold">
+            {replacingKey !== null ? "تغيير بند" : "إضافة بند"}
+          </h2>
+          {replacingKey !== null ? (
+            <div
+              className="mt-2 flex flex-wrap items-center gap-2 rounded-[var(--radius)] bg-[var(--sage-soft)] px-3 py-2 text-sm font-semibold text-[var(--sage)]"
+              role="status"
+            >
+              <span>
+                اختر البند البديل للصف{" "}
+                {rows.findIndex((r) => r.clientKey === replacingKey) + 1} من
+                نتائج البحث، وتبقى كميته وصوره وموضعه كما هي.
+              </span>
+              <button
+                type="button"
+                onClick={() => setReplacingKey(null)}
+                className="rounded-lg border border-[var(--sage)] px-3 py-1 text-sm font-bold"
+              >
+                إلغاء التغيير
+              </button>
+            </div>
+          ) : (
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              اكتب الكمية يدويًا (تقبل الأعشار مثل 12.5) ثم «إضافة» — البحث
+              ونتائجه يبقيان ظاهرين عشان تختار البند اللي بعده مباشرة.
+            </p>
+          )}
           <div className="mt-3 rounded-[var(--radius)] border-2 border-[var(--accent)] bg-[var(--surface)] p-3">
             <label htmlFor="item-search" className="sr-only">
               بحث عام في البنود
@@ -1166,7 +1333,7 @@ export function App() {
                           )}
                         </div>
                         <div className="flex shrink-0 flex-col items-stretch gap-1.5">
-                          {!item.heading && (
+                          {!item.heading && replacingKey === null && (
                             <>
                               <label
                                 htmlFor={`add-qty-${item.id}`}
@@ -1198,10 +1365,14 @@ export function App() {
                           <button
                             type="button"
                             onClick={() => addItem(item)}
-                            aria-label={`إضافة بند ${item.number ?? ""} ${item.description.slice(0, 40)}`}
+                            aria-label={
+                              replacingKey !== null
+                                ? `اختيار بند ${item.number ?? ""} بديلًا ${item.description.slice(0, 40)}`
+                                : `إضافة بند ${item.number ?? ""} ${item.description.slice(0, 40)}`
+                            }
                             className="rounded-[var(--radius)] bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--on-accent)]"
                           >
-                            إضافة
+                            {replacingKey !== null ? "اختيار كبديل" : "إضافة"}
                           </button>
                         </div>
                       </li>
@@ -1286,6 +1457,14 @@ export function App() {
                           className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-sm disabled:opacity-30"
                         >
                           ↓
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`تغيير بند الصف ${index + 1}`}
+                          onClick={() => startReplace(row)}
+                          className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-sm font-semibold"
+                        >
+                          تغيير البند
                         </button>
                         <button
                           type="button"
